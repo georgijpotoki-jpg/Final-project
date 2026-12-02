@@ -1,154 +1,128 @@
-"""Модуль Telegram-бота для управління списком товарів та сповіщення про знижки."""
-
 import asyncio
 import logging
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
-from aiogram.types import Message
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from config_manager import ConfigManager
-from parser import PriceParser
+from storage import load_data, save_data
+from parser import fetch_product_info
 
-logger = logging.getLogger(__name__)
+BOT_TOKEN = "8882226833:AAEoTosmzks0ggRUsMhZ86fHwxKQhpBUZq8"
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
 
 
-class PriceTrackerBot:
-    """Клас, що інкапсулює логіку Telegram-бота та фонового моніторингу."""
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    """Вітання та інструкція."""
+    await message.answer(
+        "Привіт! Я бот для відстеження знижок.\n"
+        "Надішли мені посилання на товар, щоб почати моніторинг.\n"
+        "Команди:\n/list - список твоїх товарів\n/clear - очистити список"
+    )
 
-    def __init__(self, token: str, config: ConfigManager, parser: PriceParser) -> None:
-        """Ініціалізує екземпляр бота та реєструє обробники команд."""
-        self.bot = Bot(token=token)
-        self.dp = Dispatcher()
-        self.config = config
-        self.parser = parser
-        self._register_handlers()
 
-    def _register_handlers(self) -> None:
-        """Прив'язує команди Telegram до методів класу."""
-        self.dp.message.register(self.cmd_start, Command("start", "help"))
-        self.dp.message.register(self.cmd_add, Command("add"))
-        self.dp.message.register(self.cmd_list, Command("list"))
-        self.dp.message.register(self.cmd_delete, Command("del"))
-        self.dp.message.register(self.cmd_check_now, Command("check"))
-        self.dp.message.register(self.handle_raw_url, F.text.startswith("http"))
+@dp.message(Command("list"))
+async def cmd_list(message: types.Message):
+    """Виводить список відстежуваних товарів користувача."""
+    user_id = str(message.from_user.id)
+    data = load_data()
+    items = data.get(user_id, [])
 
-    async def cmd_start(self, message: Message) -> None:
-        """Обробляє команду /start та виводить інструкцію."""
-        text = (
-            "👋 **Бот моніторингу цін**\n\n"
-            "Надішліть посилання на товар або скористайтеся командами:\n"
-            "• `/add <посилання>` — додати товар для відстеження\n"
-            "• `/list` — переглянути ваші товари та поточні ціни\n"
-            "• `/del <номер>` — видалити товар зі списку\n"
-            "• `/check` — перевірити всі ціни прямо зараз"
-        )
-        await message.answer(text, parse_mode="Markdown")
+    if not items:
+        await message.answer("Ваш список відстеження порожній.")
+        return
 
-    async def cmd_add(self, message: Message) -> None:
-        """Додає товар за командою /add <url>."""
-        parts = (message.text or "").split(maxsplit=1)
-        if len(parts) < 2:
-            await message.answer("⚠️ Вкажіть посилання після команди. Приклад:\n`/add https://...`", parse_mode="Markdown")
-            return
-        await self._process_new_url(message, parts[1].strip())
+    text = "📋 **Ваші товари:**\n\n"
+    for idx, item in enumerate(items, 1):
+        text += f"{idx}. [{item['name']}]({item['url']}) — **{item['last_price']} грн**\n"
+    await message.answer(text, parse_mode="Markdown", disable_web_page_preview=True)
 
-    async def handle_raw_url(self, message: Message) -> None:
-        """Дозволяє додавати товар просто відправивши посилання у чат."""
-        if message.text:
-            await self._process_new_url(message, message.text.strip())
 
-    async def _process_new_url(self, message: Message, url: str) -> None:
-        """Валідує посилання, парсить початкову ціну та зберігає в конфігурацію."""
-        if not self.parser.is_valid_url(url):
-            await message.answer("❌ Некоректне посилання. Перевірте формат URL.")
-            return
+@dp.message(Command("clear"))
+async def cmd_clear(message: types.Message):
+    """Очищує список товарів користувача."""
+    user_id = str(message.from_user.id)
+    data = load_data()
+    if user_id in data:
+        del data[user_id]
+        save_data(data)
+    await message.answer("Список товарів очищено.")
 
-        status_msg = await message.answer("⏳ Перевіряю сторінку товару...")
-        product = await self.parser.fetch_product(url)
 
-        if not product:
-            await status_msg.edit_text(
-                "❌ Не вдалося отримати ціну з цієї сторінки.\n"
-                "Можливо, сайт блокує запити або структура сторінки не підтримується."
-            )
-            return
+@dp.message()
+async def handle_url(message: types.Message):
+    """Обробляє нове посилання, парсить початкову ціну та зберігає у конфіг."""
+    url = message.text.strip()
+    if not url.startswith(("http://", "https://")):
+        await message.answer("⚠️ Будь ласка, надішліть коректне посилання (починається з http/https).")
+        return
 
-        added = self.config.add_product(message.from_user.id, url, product.title, product.price)
-        if added:
-            await status_msg.edit_text(
-                f"✅ Товар додано!\n\n📦 **{product.title}**\n💰 Поточна ціна: **{product.price:.2f}**",
-                parse_mode="Markdown"
-            )
-        else:
-            await status_msg.edit_text("ℹ️ Цей товар уже є у вашому списку відстеження.")
+    status_msg = await message.answer("⏳ Перевіряю сторінку товару...")
+    title, price = await fetch_product_info(url)
 
-    async def cmd_list(self, message: Message) -> None:
-        """Виводить список усіх товарів користувача."""
-        products = self.config.get_user_products(message.from_user.id)
-        if not products:
-            await message.answer("📭 Ваш список відстеження порожній. Надішліть посилання на товар.")
-            return
+    if not title or price is None:
+        await status_msg.edit_text("❌ Не вдалося отримати ціну. Перевірте посилання або спробуйте інший магазин.")
+        return
 
-        lines = ["📋 **Ваші товари:**\n"]
-        for idx, item in enumerate(products, start=1):
-            lines.append(f"{idx}. [{item['title']}]({item['url']}) — **{item['last_price']:.2f}**")
+    user_id = str(message.from_user.id)
+    data = load_data()
+    data.setdefault(user_id, []).append({
+        "url": url,
+        "name": title,
+        "last_price": price
+    })
+    save_data(data)
 
-        await message.answer("\n".join(lines), parse_mode="Markdown", disable_web_page_preview=True)
+    await status_msg.edit_text(f"✅ Товар додано!\n**{title}**\nПоточна ціна: **{price} грн**", parse_mode="Markdown")
 
-    async def cmd_delete(self, message: Message) -> None:
-        """Видаляє товар за його порядковим номером у списку."""
-        parts = (message.text or "").split(maxsplit=1)
-        if len(parts) < 2 or not parts[1].isdigit():
-            await message.answer("⚠️ Вкажіть номер товару зі списку. Наприклад: `/del 1`", parse_mode="Markdown")
-            return
 
-        index = int(parts[1]) - 1
-        removed_title = self.config.remove_product(message.from_user.id, index)
-        if removed_title:
-            await message.answer(f"🗑 Видалено: **{removed_title}**", parse_mode="Markdown")
-        else:
-            await message.answer("❌ Товару з таким номером не існує.")
+async def check_prices_job():
+    """Фонове завдання: перевіряє ціни всіх товарів та сповіщає про зниження."""
+    data = load_data()
+    updated = False
 
-    async def cmd_check_now(self, message: Message) -> None:
-        """Запускає позачергову перевірку цін для поточного користувача."""
-        await message.answer("🔄 Запускаю перевірку актуальних цін...")
-        await self.check_prices_for_user(message.from_user.id)
-        await message.answer("✅ Перевірку завершено.")
+    for user_id, items in data.items():
+        for item in items:
+            _, current_price = await fetch_product_info(item["url"])
+            if current_price is None:
+                continue
 
-    async def check_prices_for_user(self, user_id: int) -> None:
-        """Перевіряє всі товари користувача та надсилає сповіщення при зниженні ціни."""
-        products = self.config.get_user_products(user_id)
-        for item in products:
-            info = await self.parser.fetch_product(item["url"])
-            if not info:
-                continue  
-
-            old_price = self.config.compare_and_update_price(user_id, item["url"], info.price)
-            if old_price is not None:
-                diff = old_price - info.price
-                alert = (
-                    f"🔥 **ЦІНА ЗНИЗИЛАСЯ!**\n\n"
-                    f"📦 {item['title']}\n"
-                    f"📉 Було: ~~{old_price:.2f}~~ → Стало: **{info.price:.2f}** (економія {diff:.2f})\n"
-                    f"🔗 [Перейти до магазину]({item['url']})"
-                )
+            old_price = item["last_price"]
+            if current_price < old_price:
+                diff = round(old_price - current_price, 2)
                 try:
-                    await self.bot.send_message(user_id, alert, parse_mode="Markdown")
-                except Exception as exc:
-                    logger.error("Не вдалося надіслати повідомлення користувачу %s: %s", user_id, exc)
+                    await bot.send_message(
+                        chat_id=int(user_id),
+                        text=(
+                            f"🔥 **Ціна знизилась!**\n\n"
+                            f"Товар: [{item['name']}]({item['url']})\n"
+                            f"Стара ціна: {old_price} грн\n"
+                            f"Нова ціна: **{current_price} грн** (-{diff} грн)"
+                        ),
+                        parse_mode="Markdown"
+                    )
+                except Exception as e:
+                    logging.error(f"Помилка відправки повідомлення {user_id}: {e}")
 
-    async def monitoring_loop(self) -> None:
-        """Фоновий нескінченний цикл періодичної перевірки всіх товарів."""
-        while True:
-            data = self.config.load_data()
-            interval_sec = max(1, int(data.get("check_interval_minutes", 60))) * 60
-            await asyncio.sleep(interval_sec)
+            if current_price != old_price:
+                item["last_price"] = current_price
+                updated = True
 
-            logger.info("Запуск планової перевірки цін...")
-            for user_id_str in list(data.get("users", {}).keys()):
-                await self.check_prices_for_user(int(user_id_str))
+    if updated:
+        save_data(data)
 
-    async def run(self) -> None:
-        """Запускає паралельно фоновий моніторинг та опитування серверів Telegram."""
-        asyncio.create_task(self.monitoring_loop())
-        await self.dp.start_polling(self.bot)
+
+async def main():
+    scheduler = AsyncIOScheduler()
+    # Перевірка цін кожні 30 хвилин (для тесту можна поставити seconds=30)
+    scheduler.add_job(check_prices_job, "interval", minutes=30)
+    scheduler.start()
+
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
